@@ -2,6 +2,8 @@
 - 2026-02-26T00:01Z [USER] Install MCPs and skills needed for the graph-diffusion initialization research workflow.
 - 2026-02-26T00:01Z [ASSUMPTION] UNCONFIRMED: Add an arXiv MCP server after upgrading runtime/tooling (Python >=3.11 and/or Node-based MCP route).
 - 2026-03-04T07:58Z [USER] Execute Phase 2 conversion on all accepted Phase 1 models and provide heartbeat-style live progress updates during the run.
+- 2026-03-05T17:27Z [USER] Requested review of the Phase 3 implementation plan and README synchronization with all decisions/outcomes from Phase 1 through Phase 3 planning.
+- 2026-03-05T17:32Z [USER] Requested restoring the previously removed long-range roadmap text for Phase 4, Phase 5, and technical notes in `README.md`.
 
 [DECISIONS]
 - 2026-02-26T00:01Z [CODE] Installed curated Codex skills: `doc`, `jupyter-notebook`, `pdf`, `spreadsheet`.
@@ -25,6 +27,10 @@
 - 2026-03-04T07:58Z [CODE] Ran full Phase 2 `build` across all accepted records into `artifacts/phase2_graph_tensors/cnn_v1` with live heartbeat monitoring.
 - 2026-03-04T18:56Z [CODE] Audited all `artifacts/**/*.pt` files (`6013` total) in `diff-init` env to verify key schema and Layer1 tensor geometry consistency across Phase 1 and Phase 2 outputs.
 - 2026-03-04T18:56Z [CODE] Re-ran Phase 2 `smoke` mode against `artifacts/phase1_model_zoo/cnn_pilot_200` -> `artifacts/phase2_graph_tensors/cnn_v1` and collected fresh roundtrip/forward parity evidence.
+- 2026-03-05T17:27Z [CODE] Reviewed `docs/phase3_gnn_implementation-plan.md` against current Phase 2 code/schema/artifacts to identify README drift and separate implemented state vs planned state.
+- 2026-03-05T17:27Z [CODE] Updated `README.md` to reflect locked Phase 1/2 decisions and artifact outcomes (`3004` accepted models, `3004` Phase 2 samples, schema hash, smoke parity) plus Phase 3 planned decisions and pre-coding gates.
+- 2026-03-05T17:28Z [CODE] Ran a 20-sample `layer2` density audit in `diff-init` env as part of Phase 3 plan review and added the measured density note to `README.md`.
+- 2026-03-05T17:32Z [CODE] Re-added user-provided roadmap sections to `README.md` for Phase 4 generation/initialization, Phase 5 evaluation experiments, and technical notes/pitfalls.
 
 [DISCOVERIES]
 - 2026-02-26T00:00Z [EXP] `arxiv-mcp-server==0.3.2` incompatible with `diff-init` Python 3.10; only `0.1.0` available.
@@ -40,6 +46,7 @@
 - 2026-03-04T18:56Z [EXP] All Phase 2 sample `.pt` files (`3008` including full/sanity/smoke) share the same keyset and store Layer1 as 2D tensors: `layer1_fp32` shape `(256, 13363)` + `layer1_fp16` shape `(256, 13363)`; no `layer1` flattened vector field present.
 - 2026-03-04T18:56Z [EXP] `artifacts/phase1_model_zoo/cnn_pilot_200/metadata.jsonl` has `3068` records (`3004` accepted, `64` rejected), all with `arch_family=\"cnn\"`; per-record fields include architecture descriptors (`channels/kernel_sizes/pooling_pattern/head_hidden_dim`) and metrics (`best_train_loss`, `best_val_acc`).
 - 2026-03-04T18:56Z [EXP] Current compute inventory check reports local visibility of `8x NVIDIA RTX A5000` (CUDA available via PyTorch 2.5.1+cu121) plus `128` logical CPU threads.
+- 2026-03-05T17:28Z [EXP] Phase 3 pre-coding density audit on 20 random Phase 2 samples found `layer2` density is very high (`mean=0.9426`, `min=0.9412`, `max=0.9468`), confirming sparsification is required before GNN training.
 
 [OUTCOMES]
 - 2026-02-26T00:01Z [CODE] Skills installed and ready after Codex restart.
@@ -52,3 +59,6 @@
 - 2026-03-04T07:58Z [EXP] Phase 2 full conversion completed: `3004/3004` samples built with index parity (`3004` lines) and build summary at `artifacts/phase2_graph_tensors/cnn_v1/build_summary.json`.
 - 2026-03-04T07:58Z [EXP] Post-build decode-check passed on full dataset output (`run_000000`), including successful source state match and valid forward output shape `[2,10]`.
 - 2026-03-04T18:56Z [EXP] Fresh Phase 2 smoke run passed (`state_roundtrip_exact=true`, `forward_parity_exact=true`, `fp16_roundtrip_allclose=true`) at `2026-03-04T18:55:30+00:00`.
+- 2026-03-05T17:27Z [CODE] README now matches project reality from completed Phase 1 through Phase 3 planning; outdated proposal assumptions (MLP scope and variable graph framing) were replaced by current CNN-only and fixed-schema/DDPM-plan documentation.
+- 2026-03-05T17:28Z [CODE] README now also captures the reviewed Phase 3 density-gate evidence (`layer2` dense at ~0.943 on sampled data), explicitly marking sparsification as a required precursor to model implementation.
+- 2026-03-05T17:32Z [CODE] README now includes both the updated current-state documentation and restored future-roadmap narrative for Phases 4-5 and technical risks.

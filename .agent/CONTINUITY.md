@@ -100,6 +100,7 @@
 - 2026-03-05T17:28Z [EXP] Phase 3 pre-coding density audit on 20 random Phase 2 samples found `layer2` density is very high (`mean=0.9426`, `min=0.9412`, `max=0.9468`), confirming sparsification is required before GNN training.
 
 [OUTCOMES]
+- 2026-03-08T22:08:00+00:00 [CODE] Pushed local `main` to GitHub `main` over SSH after HTTPS push dry-run failed for missing git credentials; remote `refs/heads/main` now matches local `HEAD` commit `09569525288a0cd28a3c1c0ff47836f3865da45f`.
 - 2026-03-08T21:52:20+00:00 [CODE] The first `Setup V3` objective test did not improve the project outcome: slot-balanced loss plus auxiliary `x0` and head-slot weighting preserved numerical stability but did not improve zero-shot usefulness, and the tested `epoch_020` initializer underperformed both `Setup V2` and Kaiming on the held-out downstream comparison.
 - 2026-03-08T18:55:37+00:00 [CODE] `Setup V2` improved the failure mode but not the headline result: generated weights are now numerically sane and downstream-stable, but zero-shot accuracy remains near-random and the tested `epoch_080` initializer does not yet outperform Kaiming on the held-out downstream comparison.
 - 2026-03-08T09:09:29+00:00 [CODE] `cnn_v2_fulltrain` now has a complete 100-epoch checkpoint series under `artifacts/phase3_graph_diffusion/cnn_v2_fulltrain/`; the next decision point is evaluation of `epoch_100.pt` rather than more waiting.

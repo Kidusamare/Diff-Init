@@ -1,2 +1,4 @@
 #Ignore datasets models etc...(Too much storage needed not ideal for github)
 artifacts/
+__pycache__/
+*.pyc

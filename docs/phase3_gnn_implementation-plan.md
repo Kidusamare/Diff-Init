@@ -456,3 +456,635 @@ Before writing any model code, run these in order:
 5. **Confirm `metadata_cond` shape and dtype** — needed to size the cond projection MLP
 
 Only after all five pass should you open `model.py`.
+
+---
+
+## 10. Implementation Notes After Baseline Run
+
+These notes record what actually happened once the baseline plan above was implemented and exercised on the full dataset.
+
+### 10.1 What completed
+
+- Full prep build completed on all `3004` Phase 2 samples, producing `2703` train and `301` validation samples under `artifacts/phase3_graph_diffusion/cnn_v1_fullprep/prep`.
+- The sparse graph construction path worked as intended and reduced sampled graph density from roughly `0.943` in dense Phase 2 `layer2` to roughly `0.0193` in the Phase 3 sparse `edge_index`.
+- Single-GPU train smoke, sample smoke, 2-GPU DDP smoke, and 8-GPU DDP smoke all completed successfully.
+- A full 8-GPU training run completed for `100` epochs and wrote checkpoints every `10` epochs under `artifacts/phase3_graph_diffusion/cnn_v1_fulltrain_p2p_off/train/checkpoints/`.
+- Eval code was implemented and run on the finished `epoch_100.pt` checkpoint.
+
+### 10.2 Runtime constraint discovered on this machine
+
+Multi-rank full-prep training beyond 2 GPUs required:
+
+```bash
+NCCL_P2P_DISABLE=1
+```
+
+Without that setting, the initial 8-GPU launch failed before epoch 1 during DDP/NCCL startup with parameter verification inconsistency and watchdog timeout behavior. With `NCCL_P2P_DISABLE=1`, both 4-GPU and 8-GPU smokes passed and the 100-epoch 8-GPU run completed normally.
+
+### 10.3 Training outcome
+
+The full 100-epoch run improved diffusion validation loss materially:
+
+- early corrected 8-GPU run: `val_loss ~= 1.019`
+- late full run: best recent `val_loss ~= 1.00043` at epoch `99`
+- final epoch `100`: `train_loss = 3.95798`, `val_loss = 1.00077`, `global_step = 8500`
+
+This is enough to say the implemented diffusion/GNN pipeline is numerically functioning and is trainable at full scale.
+
+However, `x0` reconstruction remained highly erratic throughout training, which was an early warning that lower diffusion loss was not translating into useful reconstructed weights.
+
+### 10.4 Evaluation outcome
+
+Fast-sampler eval (`32` reverse steps) on the finished `epoch_100` checkpoint remained poor:
+
+- zero-shot generated validation accuracy on 5 held-out models stayed near random: roughly `0.0758` to `0.1203`
+- the corresponding held-out source models stayed near `0.9827` to `0.9877`
+- nearest-train cosine similarity stayed very low: roughly `0.0018` to `0.0100`
+
+Interpretation:
+
+- the model is not simply memorizing training weights
+- the current setup is still not generating useful initializations
+
+### 10.5 Downstream failure mode
+
+The most important failure signal is not diffusion loss. It is downstream optimization behavior.
+
+On held-out `run_000021`, generated initialization from `epoch_100` still diverged under SGD at step `2` with `NaN` loss for all three tested seeds, while Kaiming stayed stable and crossed the Phase 1 acceptance threshold at step `844` for all three seeds.
+
+This means the current baseline should be treated as:
+
+- infrastructure success
+- training success at the numerical level
+- generation failure at the initialization-quality level
+
+### 10.6 Practical conclusion
+
+Do not spend more epochs on the current baseline as the default next move. The full 100-epoch run already showed that better diffusion validation loss alone does not solve the actual initialization problem.
+
+The next work should change the setup, not just the training duration.
+
+---
+
+## 11. Next Step Plan: Setup V2
+
+The next iteration should focus on fixing scale restoration, node identity, and training target alignment before changing backbone depth or graph topology again.
+
+### 11.1 First diagnostic before retraining
+
+Before changing training code, run a tiny evaluation against the finished `epoch_100` checkpoint using the full `1000` DDPM reverse steps on `1-2` held-out samples.
+
+Why:
+
+- current eval used the fast `32`-step sampler
+- we should explicitly rule out "the checkpoint is acceptable but the fast sampler is too lossy"
+- if the full-step sampler is still near-random and still diverges downstream, the problem is clearly the learned setup, not just the shortened sampling path
+
+### 11.2 Change normalization granularity
+
+Move from global normalization to per-slot normalization.
+
+Why:
+
+- current `row_owner` groups are only the coarse raw IDs `{2, 4, 6}`
+- that grouping is too coarse to preserve scale differences across conv weights, biases, head weights, and classifier parameters
+- the observed downstream divergence is consistent with broken or overly coarse scale restoration
+
+Required change:
+
+- compute normalization stats at logical-slot granularity during prep
+- keep the old global stats only as a diagnostic
+- use per-slot denormalization during sampling and eval
+
+### 11.3 Upgrade node identity features
+
+Add richer slot-aware node features instead of relying mainly on the coarse owner embedding.
+
+Recommended additions:
+
+- logical slot id
+- weight-vs-bias flag
+- row index within tensor
+- rows-in-tensor or normalized row position
+- tensor shape features such as fan-in and fan-out
+
+Why:
+
+- the current model has weak information about what each row actually represents
+- a graph node corresponding to a conv kernel row and a graph node corresponding to a bias row should not be distinguished only by coarse owner grouping and active fraction
+
+### 11.4 Change the diffusion training target
+
+Do not keep pure epsilon prediction as the only training signal in the next setup.
+
+Preferred options:
+
+1. switch to `v`-prediction
+2. keep epsilon prediction but add an auxiliary masked `x0` reconstruction loss
+
+Why:
+
+- diffusion loss improved substantially in the baseline
+- useful generated `layer1` quality did not improve enough to matter
+- this suggests the optimized objective is not aligned tightly enough with the thing we actually care about: stable, correctly scaled recovered weights
+
+### 11.5 Add generation-time safety and diagnostics
+
+Before downstream SGD, compare generated per-layer or per-slot statistics to real zoo statistics.
+
+Required checks:
+
+- per-slot mean
+- per-slot std
+- inactive-entry max absolute value
+- optional per-slot rescaling experiment for debugging only
+
+Why:
+
+- generated models currently blow up by SGD step `2`
+- we should catch pathological scale or offset issues before handing them to downstream training
+
+### 11.6 What not to change first
+
+Do not make these the first response:
+
+- do not increase epochs again on the current setup
+- do not enlarge the backbone first
+- do not revisit sparse graph topology first
+
+Reason:
+
+- the baseline already trained long enough to show that lower diffusion validation loss is not the limiting factor
+- the failure mode looks more like normalization/objective/identity mismatch than raw model capacity
+
+### 11.7 Recommended experiment order
+
+Run Setup V2 in this order:
+
+1. full-step sampler diagnostic on baseline `epoch_100`
+2. implement per-slot normalization
+3. implement richer slot identity features
+4. switch to `v`-prediction or epsilon plus auxiliary masked `x0` loss
+5. retrain once on the full prep split
+6. rerun zero-shot, memorization, and generated-vs-Kaiming eval
+
+### 11.8 Current stance on graph representation
+
+The current sparse graph is acceptable for the next iteration and should not be the first thing changed.
+
+Why:
+
+- it already fixed the main density problem from the original dense `layer2`
+- the dominant observed failure is not "the model cannot propagate information across the graph"
+- the stronger evidence points to scale restoration, weak node identity, and target mismatch
+
+If Setup V2 still fails after those fixes, then revisit the graph representation in a later revision.
+
+---
+
+## 12. Implementation Notes After Setup V2
+
+These notes record what happened after the `Setup V2` plan above was actually implemented and evaluated.
+
+### 12.1 What changed in code
+
+`Setup V2` landed the following concrete changes in the Phase 3 stack:
+
+- prep now writes per-slot normalization statistics in `slot_stats.json`
+- dataset and sampler paths use per-slot normalization / denormalization
+- row-level slot features were added on top of the baseline graph inputs:
+  - logical slot identity
+  - bias-vs-weight signal
+  - row position within slot
+  - rows-per-slot signal
+  - `fan_in` / `fan_out` features
+- training now supports `pred_v` in addition to epsilon prediction
+- eval now logs per-slot generated statistics
+- the sampler was corrected to run under `torch.no_grad()` for long reverse-diffusion loops
+
+### 12.2 Runtime outcome
+
+`Setup V2` ran end-to-end:
+
+- full prep rebuild completed for all `3004` samples under `artifacts/phase3_graph_diffusion/cnn_v2/prep`
+- single-process smoke checks passed
+- a full 8-GPU `100` epoch run completed under `artifacts/phase3_graph_diffusion/cnn_v2_fulltrain`
+
+Final training state:
+
+- final epoch `100`: `train_loss = 6.0098`, `val_loss = 1.7449`, `train_x0 = 0.8939`, `val_x0 = 1.0645`
+- best observed validation loss in the run was at epoch `82`: `val_loss = 1.5642`
+- best observed validation `x0` reconstruction was at epoch `74`: `val_x0 = 0.8951`
+
+Because `Setup V2` used `pred_v`, these raw loss values are not directly comparable to the earlier `pred_noise` baseline. They are useful as internal training telemetry only.
+
+### 12.3 Important diagnostic finding before judging V2
+
+The baseline `cnn_v1` checkpoint was re-evaluated with the full `1000` reverse steps.
+
+Result:
+
+- it still failed badly
+- generated per-slot scales were catastrophically wrong
+- zero-shot accuracy stayed near random
+
+Conclusion:
+
+- the earlier `32`-step sampler was not the main reason `cnn_v1` failed
+- the learned model / objective / normalization setup really was the problem
+
+### 12.4 V2 zero-shot evaluation result
+
+Quick `32`-step evaluation was run on `cnn_v2` late checkpoints.
+
+Results:
+
+- `epoch_080` mean generated zero-shot validation accuracy across 5 held-out models: `0.1033`
+- `epoch_100` mean generated zero-shot validation accuracy across 5 held-out models: `0.1031`
+- held-out source models remained near `0.9845`
+- nearest-train cosine similarity remained low, so `v2` still was not memorizing
+
+Interpretation:
+
+- `Setup V2` did not solve zero-shot usefulness
+- generated models remain near-random when evaluated without SGD
+
+### 12.5 V2 downstream comparison result
+
+`Setup V2` did materially improve the downstream failure mode.
+
+On held-out `run_000021` with `epoch_080`:
+
+- generated initialization no longer diverged
+- all 3 tested seeds trained stably
+- generated best val accuracy reached roughly `0.9848` to `0.9858`
+- Kaiming still performed slightly better, reaching roughly `0.9858` to `0.9878`
+- Kaiming matched or beat the steps-to-threshold result in every tested seed
+
+Interpretation:
+
+- `Setup V2` fixed the catastrophic instability from `cnn_v1`
+- but it still did not produce an initializer that beats Kaiming
+
+### 12.6 Practical conclusion
+
+`Setup V2` should be treated as a meaningful improvement, but not a success against the project hypothesis.
+
+What `Setup V2` fixed:
+
+- generated weights are now numerically sane
+- slot scales are no longer catastrophically wrong
+- downstream SGD no longer explodes immediately
+
+What `Setup V2` did not fix:
+
+- zero-shot quality is still near random
+- generated initialization still does not outperform Kaiming
+
+That means the next iteration should focus on making the training objective care more about the small, high-leverage slots that matter for initialization quality.
+
+---
+
+## 13. Next Step Plan: Setup V3
+
+The recommended `Setup V3` keeps the `Setup V2` graph, normalization, and conditioning machinery, and changes the objective so the model stops being dominated by the largest tensors.
+
+### 13.1 Core hypothesis
+
+The current training loss is still dominated by the biggest slots, especially `fc0.weight`.
+
+Why this matters:
+
+- large slots contribute the most active elements
+- small but important tensors such as `fc1.weight`, `fc1.bias`, and other bias terms contribute far fewer elements
+- a plain masked MSE over all active entries can look numerically fine while still under-training the slots that matter most for useful initialization
+
+`Setup V2` evidence supports this:
+
+- generated models are stable
+- overall scales are reasonable
+- but zero-shot is still weak and Kaiming still wins
+
+That is exactly what you would expect if the model learned "generic safe weights" for the bulk tensors without learning the small decisive tensors well enough.
+
+### 13.2 V3 training objective change
+
+Replace the current global active-entry loss with a slot-balanced loss.
+
+Required change:
+
+- compute masked loss separately for each logical slot
+- average over active slots instead of averaging over all active entries at once
+
+Conceptually:
+
+```python
+loss_v = mean_over_active_slots( mse_slot(v_hat, v_target) )
+```
+
+Why:
+
+- this prevents `fc0.weight` from dominating the entire objective
+- it forces the model to spend comparable learning capacity on small slots
+
+### 13.3 Add auxiliary x0 loss for V3
+
+Keep `pred_v`, but now turn on an auxiliary slot-balanced `x0` reconstruction loss.
+
+Recommended starting form:
+
+```python
+loss = loss_v + lambda_x0 * loss_x0
+```
+
+with `lambda_x0` in the range `0.1` to `0.25`.
+
+Why:
+
+- `Setup V2` already proved that `pred_v` is stable
+- the next problem is not stability, it is usefulness
+- an auxiliary `x0` term should make the model care more directly about reconstructing usable weights
+
+### 13.4 Upweight the classifier/head slots
+
+Do not treat all slots equally inside the slot-balanced objective.
+
+Recommended first weighting:
+
+- modest extra weight on `fc1.weight`
+- modest extra weight on `fc1.bias`
+- optional smaller boost on all bias slots
+
+Why:
+
+- these tensors are small
+- they are easy to underfit
+- they are disproportionately important for actual downstream behavior
+
+This should be a targeted weighting change, not a huge heuristic schedule.
+
+### 13.5 Keep these V2 pieces unchanged for V3
+
+Do not change these at the start of `Setup V3`:
+
+- keep per-slot normalization
+- keep the current sparse graph
+- keep the current model width/depth
+- keep the current row-slot feature set
+- keep `pred_v` as the primary target
+
+Reason:
+
+- `Setup V2` already fixed the catastrophic scale and divergence problem
+- changing everything at once would destroy the signal from that progress
+
+### 13.6 V3 evaluation protocol
+
+Evaluate `Setup V3` in two stages:
+
+1. quick `32`-step screen across late checkpoints to find the best checkpoint
+2. full-step evaluation on the best checkpoint
+
+Required metrics:
+
+- zero-shot held-out accuracy
+- nearest-train cosine similarity
+- per-slot generated-vs-source std / mean deltas
+- generated-vs-Kaiming downstream comparison
+
+Success criterion for `Setup V3`:
+
+- generated initialization must remain stable
+- and it must at least beat or clearly match Kaiming on the downstream comparison, not merely avoid divergence
+
+### 13.7 If V3 still fails
+
+If `Setup V3` still produces stable-but-not-better initializations, then the next revision should finally revisit the representation itself.
+
+The first representation-level follow-up after `Setup V3` would be:
+
+- replace single dominant-slot row identity with a multi-slot row-mixture feature representation
+
+But that should be deferred until after the slot-balanced objective test, because `Setup V2` already showed that objective alignment is still a more immediate issue than graph connectivity.
+
+---
+
+## 14. Implementation Notes After Setup V3
+
+These notes record what happened after `Setup V3` was actually implemented and run.
+
+### 14.1 What changed in code
+
+`Setup V3` kept the `Setup V2` data path and model inputs, but changed the training objective:
+
+- training now supports slot-balanced loss reduction instead of only global active-entry averaging
+- the primary `pred_v` target remained unchanged
+- an auxiliary slot-balanced `x0` reconstruction term was enabled
+- the first tested defaults were:
+  - `loss_reduction = slot_balanced`
+  - `x0_loss_weight = 0.1`
+  - modest extra slot weights on:
+    - all bias slots
+    - `fc1.weight`
+    - `fc1.bias`
+
+This was implemented specifically to test whether the remaining gap was caused by under-training small but high-leverage tensors.
+
+### 14.2 Training outcome
+
+The first full `Setup V3` run completed its planned `100` epochs under:
+
+- `artifacts/phase3_graph_diffusion/cnn_v3_fulltrain`
+
+The final epoch was:
+
+- epoch `100`
+- `global_step = 8500`
+- `train_loss = 6.2301`
+- `val_loss = 1.8018`
+- `train_x0 = 0.8720`
+- `val_x0 = 1.0235`
+
+Among the saved checkpoints, the best validation-loss checkpoint was:
+
+- `epoch_020.pt`
+- `val_loss = 1.6411`
+- `val_x0 = 0.8621`
+
+As with `Setup V2`, these raw losses are only useful as internal training telemetry because the objective is `pred_v` plus auxiliary `x0`, not the original baseline objective.
+
+### 14.3 Quick zero-shot evaluation result
+
+Quick `32`-step evaluation was run on `epoch_020.pt` over 5 held-out validation models.
+
+Results:
+
+- mean generated zero-shot validation accuracy: `0.0991`
+- mean held-out source validation accuracy: `0.9845`
+- max nearest-train cosine similarity: `0.0124`
+- inactive entries remained exactly zero
+- generated weight scale remained sane
+
+Interpretation:
+
+- `Setup V3` preserved the numerical stability gained in `Setup V2`
+- `Setup V3` still did not solve zero-shot usefulness
+- `Setup V3` still was not memorizing training examples
+
+### 14.4 Downstream comparison result
+
+The decisive result came from the generated-vs-Kaiming comparison on held-out `run_000021`.
+
+Generated initialization remained stable for all three tested seeds, but the downstream result regressed relative to `Setup V2`.
+
+Generated best validation accuracy:
+
+- seed `2026`: `0.9722`
+- seed `2027`: `0.9752`
+- seed `2028`: `0.9730`
+
+Kaiming best validation accuracy:
+
+- seed `2026`: `0.9858`
+- seed `2027`: `0.9873`
+- seed `2028`: `0.9878`
+
+In addition:
+
+- generated initialization never crossed the Phase 1 acceptance threshold within the 5-epoch compare budget
+- Kaiming still crossed that threshold at step `844` for all three seeds
+
+Interpretation:
+
+- `Setup V3` did not improve usefulness
+- the slot-balanced objective by itself was not the missing ingredient
+- on this first test, it actually underperformed the best observed `Setup V2` downstream behavior
+
+### 14.5 Practical conclusion after V3
+
+The main conclusion from `Setup V3` is that objective reweighting is no longer the highest-value next lever.
+
+What `Setup V3` confirmed:
+
+- the pipeline can stay numerically stable under a more targeted objective
+- head-slot weighting alone does not unlock useful initializations
+- the remaining bottleneck is probably not "the model is ignoring small slots because of the reduction formula"
+
+That shifts the next branch away from another loss-only change and toward the graph / representation itself.
+
+---
+
+## 15. Current Bottleneck Theory
+
+The current evidence suggests that the bottleneck is now representational, not just objective-level.
+
+### 15.1 Core theory
+
+The model can now generate weights with plausible scale and masking behavior, but it still does not understand parameter role well enough to generate functionally useful initializations.
+
+In other words:
+
+- it has learned "safe-looking weight statistics"
+- it has not learned the higher-order structure that makes those weights a good SGD starting point
+
+### 15.2 Why the current graph is likely too lossy
+
+The current row graph is still a compressed view of the parameter space:
+
+- each diffusion node is a large packed row from the fixed `256 x 13363` representation
+- rows are assigned one dominant logical slot id, even though some rows overlap multiple logical tensors because of the fixed packing
+- row-to-row edges are mostly:
+  - local chain edges
+  - self-loops
+  - anchor links within owner segments
+  - anchor links across neighboring segments
+
+This appears sufficient for:
+
+- recovering rough per-slot scale
+- preserving masks
+- avoiding catastrophic divergence
+
+But it appears insufficient for:
+
+- representing exact tensor role
+- representing cross-tensor dependencies that matter for optimization
+- learning the difference between "statistically plausible" and "functionally useful"
+
+### 15.3 Evidence supporting the bottleneck theory
+
+The observed pattern across `v1`, `v2`, and `v3` is consistent:
+
+- `v1` failed catastrophically because scale restoration and conditioning were too weak
+- `v2` fixed scale and downstream stability
+- `v3` changed the loss and still did not beat Kaiming
+- nearest-train cosine similarity stayed low throughout, so this is not mainly a memorization issue
+
+That combination strongly suggests:
+
+- the remaining failure is not primarily in DDPM math
+- not primarily in normalization
+- not primarily in sampler length
+- not primarily in loss weighting
+
+The unresolved problem is that the current graph likely does not expose enough structure for the denoiser to infer what a row *means* in the network.
+
+### 15.4 Working hypothesis for the next representation revision
+
+The next representation revision should make tensor role explicit instead of encoding it only indirectly through row packing and a single dominant slot label.
+
+The recommended next branch is a graph upgrade that keeps row nodes as the diffused objects, but adds a more informative conditioning structure around them.
+
+The current best candidate is:
+
+- keep row nodes as the objects that carry noisy / denoised `layer1`
+- add logical slot nodes for tensors like:
+  - `conv0.weight`
+  - `conv0.bias`
+  - `fc0.weight`
+  - `fc1.bias`
+- connect rows to slots with overlap-aware edges
+- connect slots to each other with architecture-aware edges
+- replace single-slot row identity with a multi-slot row-mixture representation
+
+### 15.5 Concrete Graph V4 direction
+
+The next graph revision should start from this shape:
+
+1. **Row nodes**
+   - remain the only nodes that carry diffused `layer1` values
+
+2. **Slot nodes**
+   - one conditioning node per logical tensor slot
+
+3. **Row-to-slot edges**
+   - weighted by overlap fraction between the packed row and the slot slice
+   - optionally include row position within slot as an edge feature
+
+4. **Slot-to-slot edges**
+   - connect weight/bias pairs
+   - connect adjacent layers in architecture order
+   - encode classifier path relationships explicitly
+
+5. **Light row-to-row edges**
+   - keep local chain edges inside slot segments
+   - do not rely on row-to-row edges as the main source of semantics
+
+6. **Row-mixture features**
+   - top-k overlapping slot ids per row
+   - overlap fractions
+   - normalized row position within each overlapping slot
+
+### 15.6 Practical implication
+
+The next high-value experiment is not:
+
+- more epochs on `Setup V3`
+- another small loss-weight tweak
+- a wider/deeper backbone on the current graph
+
+The next high-value experiment is:
+
+- redesign the graph representation so the denoiser gets a more faithful description of tensor role and cross-slot structure
+
+That is the current best explanation for why the model can generate stable weights without generating useful initializations.

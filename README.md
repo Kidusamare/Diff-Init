@@ -1,12 +1,12 @@
 # Graph-Based Diffusion for Neural Network Initialization
 
-This repository now reflects the post-Phase-1 and post-Phase-2 state of the project, plus the locked implementation plan for Phase 3.
+This repository now reflects the post-Phase-1 and post-Phase-2 state of the project, plus a runnable baseline implementation for Phase 3.
 
-## Status (as of 2026-03-05)
+## Status (as of 2026-03-08)
 
 - Phase 1 is implemented and executed at scale on CNN-only MNIST models.
 - Phase 2 is implemented and fully built for all accepted Phase 1 models.
-- Phase 3 has a revised, decision-locked implementation plan in `docs/phase3_gnn_implementation-plan.md` and is not coded yet.
+- Phase 3 now has a runnable baseline implementation for prep, training, and sample smoke paths, with the full evaluation stack still pending.
 
 ## Objective
 
@@ -28,6 +28,13 @@ Use conda env `diff-init`.
 ```bash
 source ~/miniconda3/etc/profile.d/conda.sh
 conda activate diff-init
+```
+
+Install the Phase 3 baseline runtime dependencies inside that env:
+
+```bash
+python -m pip install pytest torch_geometric pyg_lib torch_scatter torch_sparse torch_cluster torch_spline_conv \
+  -f https://data.pyg.org/whl/torch-2.5.0+cu121.html
 ```
 
 Latest recorded execution environment from project artifacts:
@@ -160,11 +167,21 @@ DDPM contract (v1):
   - `masked_ddpm_noising(...)`
   - `masked_eps_mse_loss(...)`
 
-## Phase 3 (Planned, Not Implemented Yet): Graph Diffusion Denoiser
+## Phase 3 (Baseline Implemented): Graph Diffusion Denoiser
 
 Source of truth:
 
 - `docs/phase3_gnn_implementation-plan.md`
+- `phase3/`
+- `scripts/phase3_prepare.py`
+- `scripts/phase3_train.py`
+- `scripts/phase3_sample.py`
+- `scripts/phase3_eval.py`
+
+Current baseline scope:
+
+- Implements the prep checklist, sparse edge caching, PyG dataset, cosine DDPM schedule, `TransformerConv` denoiser, DDP-ready train loop, EMA checkpoints, sample smoke path, and an evaluation surface for zero-shot MNIST checks, nearest-neighbor memorization checks, and generated-vs-Kaiming comparison runs.
+- Full long-horizon experiment sweeps still remain to be run on a stronger checkpoint trained beyond the current smoke/sanity budget.
 
 Locked planning decisions:
 
@@ -204,6 +221,110 @@ Required pre-coding gates (from plan):
 3. Compute global normalization stats and verify normalized batch mean/std.
 4. Run per-owner normalization diagnostic.
 5. Confirm `metadata_cond` shape/dtype before sizing conditioning modules.
+
+Baseline commands:
+
+```bash
+# 1) audit Phase 2 samples and confirm sparsification inputs
+python scripts/phase3_prepare.py \
+  --mode audit \
+  --phase2-dir artifacts/phase2_graph_tensors/cnn_v1 \
+  --limit 20
+
+# 2) build prep artifacts
+python scripts/phase3_prepare.py \
+  --mode build \
+  --phase2-dir artifacts/phase2_graph_tensors/cnn_v1 \
+  --output-root artifacts/phase3_graph_diffusion/cnn_v1
+
+# 3) dataset smoke
+python scripts/phase3_prepare.py \
+  --mode smoke \
+  --prep-dir artifacts/phase3_graph_diffusion/cnn_v1/prep
+
+# 4) tiny training smoke
+python scripts/phase3_train.py \
+  --prep-dir artifacts/phase3_graph_diffusion/cnn_v1/prep \
+  --output-root artifacts/phase3_graph_diffusion/cnn_v1 \
+  --max-epochs 1 \
+  --limit-train-batches 1 \
+  --limit-val-batches 1
+
+# 5) sample smoke from a prepared sample
+python scripts/phase3_sample.py \
+  --prep-dir artifacts/phase3_graph_diffusion/cnn_v1/prep \
+  --checkpoint-path artifacts/phase3_graph_diffusion/cnn_v1/train/checkpoints/epoch_001.pt \
+  --sample-path artifacts/phase2_graph_tensors/cnn_v1/samples/run_000000.pt \
+  --num-steps-override 4
+
+# 6) zero-shot eval + memorization + generated-vs-Kaiming comparison
+python scripts/phase3_eval.py \
+  --checkpoint-path artifacts/phase3_graph_diffusion/cnn_v1/train/checkpoints/epoch_001.pt \
+  --prep-dir artifacts/phase3_graph_diffusion/cnn_v1/prep \
+  --output-root artifacts/phase3_graph_diffusion/cnn_v1 \
+  --num-eval-samples 3 \
+  --num-steps-override 32 \
+  --compare-samples 1 \
+  --compare-seeds 3 \
+  --compare-epochs 5
+```
+
+Phase 3 tests:
+
+```bash
+python -m pytest tests/test_phase3_baseline.py tests/test_phase3_eval.py
+```
+
+Setup V2 commands:
+
+```bash
+# 1) rebuild prep with per-slot normalization stats and richer row-slot features
+python scripts/phase3_prepare.py \
+  --mode build \
+  --phase2-dir artifacts/phase2_graph_tensors/cnn_v1 \
+  --output-root artifacts/phase3_graph_diffusion/cnn_v2
+
+# 2) inspect the rebuilt prep
+python scripts/phase3_prepare.py \
+  --mode smoke \
+  --prep-dir artifacts/phase3_graph_diffusion/cnn_v2/prep
+
+# 3) single-process Setup V3 smoke using slot-balanced v-prediction
+python scripts/phase3_train.py \
+  --prep-dir artifacts/phase3_graph_diffusion/cnn_v2/prep \
+  --output-root artifacts/phase3_graph_diffusion/cnn_v2 \
+  --objective pred_v \
+  --max-epochs 1 \
+  --limit-train-batches 1 \
+  --limit-val-batches 1 \
+  --checkpoint-every 1
+
+# 4) full-step diagnostic on the old v1 checkpoint without the 32-step shortcut
+python scripts/phase3_eval.py \
+  --checkpoint-path artifacts/phase3_graph_diffusion/cnn_v1_fulltrain_p2p_off/train/checkpoints/epoch_100.pt \
+  --prep-dir artifacts/phase3_graph_diffusion/cnn_v1_fullprep/prep \
+  --output-root artifacts/phase3_graph_diffusion/cnn_v1_fulltrain_p2p_off \
+  --num-eval-samples 1 \
+  --compare-samples 0 \
+  --eval-tag fullsteps_1sample
+
+# 5) first real Setup V3 multi-GPU run on this machine
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 NCCL_P2P_DISABLE=1 \
+torchrun --standalone --nproc_per_node=8 scripts/phase3_train.py \
+  --prep-dir artifacts/phase3_graph_diffusion/cnn_v2/prep \
+  --output-root artifacts/phase3_graph_diffusion/cnn_v3_fulltrain \
+  --objective pred_v \
+  --max-epochs 100 \
+  --checkpoint-every 10
+```
+
+Current Setup V2 findings:
+
+- Full-step evaluation on the old `cnn_v1` checkpoint still produced unusable weights with per-slot standard deviations in the hundreds, so the failure was not just the fast 32-step sampler.
+- `cnn_v2` now switches the prep path to per-slot normalization and adds row-level slot features (`is_bias`, row position within slot, rows per slot, `fan_in`, `fan_out`) on top of the baseline graph inputs.
+- The new objective surface supports both `pred_noise` and `pred_v`; the current `v2` run uses `pred_v`.
+- `Setup V3` keeps the `v2` representation, but the train loop now defaults to slot-balanced loss reduction, `x0_loss_weight=0.1`, and modest extra weighting on bias slots plus `fc1.weight` / `fc1.bias`.
+- On this machine, multi-GPU Phase 3 training still requires `NCCL_P2P_DISABLE=1`.
 
 ## Phase 4 (Future): Generation & Initialization
 *Objective: Use the trained model to initialize a brand new network.*

@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from .model import GraphDiffusionDenoiser
+from .model import build_denoiser
 from .sample import build_sampling_tensors, checkpoint_objective, load_checkpoint, sample_with_ema
 from .schedule import DiffusionSchedule
 from .utils import (
@@ -127,8 +127,8 @@ def select_eval_records(
     return val_rows[: max(0, int(num_eval_samples))]
 
 
-def build_ema_model(checkpoint: Mapping[str, object], device: torch.device) -> GraphDiffusionDenoiser:
-    model = GraphDiffusionDenoiser(**checkpoint["model_config"]).to(device)
+def build_ema_model(checkpoint: Mapping[str, object], device: torch.device) -> nn.Module:
+    model = build_denoiser(checkpoint["model_config"]).to(device)
     model.load_state_dict(checkpoint["ema_state"]["model"])
     model.eval()
     return model
@@ -300,6 +300,7 @@ def evaluate_generated_sample(
         "sample_path": str(sample_path),
         "num_steps_override": num_steps_override,
         "objective": objective,
+        "graph_format": str(tensors["graph_format"]),
         "normalization_mode": str(tensors["normalization_mode"]),
         "zero_shot_val_acc_generated": zero_shot_generated,
         "zero_shot_val_acc_source": zero_shot_source,

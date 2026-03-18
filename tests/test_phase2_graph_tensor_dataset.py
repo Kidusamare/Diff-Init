@@ -80,8 +80,9 @@ def test_encode_shapes_and_missing_conv2_behavior() -> None:
     assert flat_mask[s_b["start"] : s_b["end"]].sum().item() == 0
 
     row_owner = sample["row_owner"].tolist()
+    assert set(row_owner).issubset({-1, 2, 4, 6})
+    assert phase2.SLOT_TO_OWNER["conv1.weight"] in row_owner
     assert phase2.SLOT_TO_OWNER["conv2.weight"] in row_owner
-    assert phase2.SLOT_TO_OWNER["conv2.bias"] in row_owner
 
 
 def test_decode_roundtrip_fp32_exact() -> None:

@@ -18,6 +18,11 @@ DEFAULT_OUTPUT_ROOT = Path("artifacts/phase3_graph_diffusion/cnn_v1")
 DEFAULT_SPLIT_SEED = 17
 DEFAULT_VAL_FRACTION = 0.1
 DEFAULT_NORMALIZATION_MODE = "per_slot"
+GRAPH_FORMAT_HOMOGENEOUS = "homogeneous"
+GRAPH_FORMAT_ROWSLOT_HETERO = "rowslot_hetero"
+GRAPH_FORMAT_ROWSLOTLAYER_TRIPARTITE = "rowslotlayer_tripartite"
+PHASE2_ROWSLOT_SCHEMA_VERSION = "graph_tensor_v2_rowslot_hetero"
+PHASE2_ROWSLOTLAYER_SCHEMA_VERSION = "graph_tensor_v3_rowslotlayer_tripartite"
 ROW_SLOT_FEATURE_NAMES: Tuple[str, ...] = (
     "is_bias",
     "row_index_in_slot_norm",
@@ -106,6 +111,44 @@ def load_phase2_sample(sample_path: Path) -> Dict[str, object]:
 
 def load_phase2_manifest(sample_path: Path) -> Dict[str, object]:
     return load_json(phase2_manifest_path_for_sample(sample_path))
+
+
+def phase2_schema_version(phase2_dir: Path) -> str:
+    manifest_path = phase2_dir / "schema_manifest.json"
+    if manifest_path.exists():
+        manifest = load_json(manifest_path)
+        return str(manifest.get("schema_version", ""))
+    rows = load_jsonl(phase2_dir / "index.jsonl")
+    if not rows:
+        return ""
+    first_row = rows[0]
+    if "schema_version" in first_row:
+        return str(first_row["schema_version"])
+    sample = load_phase2_sample(Path(str(first_row["sample_path"])))
+    return str(sample.get("schema_version", "graph_tensor_v1"))
+
+
+def graph_format_from_schema_version(schema_version: str) -> str:
+    if str(schema_version) == PHASE2_ROWSLOT_SCHEMA_VERSION:
+        return GRAPH_FORMAT_ROWSLOT_HETERO
+    if str(schema_version) == PHASE2_ROWSLOTLAYER_SCHEMA_VERSION:
+        return GRAPH_FORMAT_ROWSLOTLAYER_TRIPARTITE
+    return GRAPH_FORMAT_HOMOGENEOUS
+
+
+def graph_format_from_phase2_dir(phase2_dir: Path) -> str:
+    return graph_format_from_schema_version(phase2_schema_version(phase2_dir))
+
+
+def graph_format_from_prep(prep_dir: Path) -> str:
+    metadata_path = prep_dir / "prep_metadata.json"
+    if metadata_path.exists():
+        metadata = load_json(metadata_path)
+        return str(metadata.get("graph_format", GRAPH_FORMAT_HOMOGENEOUS))
+    rows = load_jsonl(prep_dir / "index.jsonl")
+    if rows:
+        return str(rows[0].get("graph_format", GRAPH_FORMAT_HOMOGENEOUS))
+    return GRAPH_FORMAT_HOMOGENEOUS
 
 
 def remap_owner_ids(row_owner: torch.Tensor, raw_to_mapped: Mapping[int, int]) -> torch.Tensor:

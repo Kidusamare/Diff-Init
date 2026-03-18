@@ -1088,3 +1088,244 @@ The next high-value experiment is:
 - redesign the graph representation so the denoiser gets a more faithful description of tensor role and cross-slot structure
 
 That is the current best explanation for why the model can generate stable weights without generating useful initializations.
+
+### 15.7 Phase 2 v2 / Phase 3 v4 implementation status
+
+This row-slot heterograph branch is now implemented in-repo.
+
+Implemented artifacts and code paths:
+
+- `scripts/phase2_graph_tensor_dataset_v2.py`
+- `phase3/prepare.py` dual-path support for homogeneous vs `rowslot_hetero`
+- `phase3/dataset.py` returning `HeteroData` for `Phase 2 v2` prep
+- `phase3/model.py` `RowSlotHeteroDiffusionDenoiser` with a `HeteroConv` hybrid backbone
+- `phase3/train.py`, `phase3/sample.py`, and `phase3/eval.py` dispatching on `model_kind`
+- focused tests in `tests/test_phase2_graph_tensor_dataset_v2.py` and `tests/test_phase3_v4.py`
+
+Verified smoke chain:
+
+- Phase 2 v2 `scan` on 50 records
+- Phase 2 v2 `overlap-audit` on 50 records
+- Phase 2 v2 `build --limit 8`
+- Phase 2 v2 `smoke`
+- Phase 3 v4 `prepare audit/build/smoke`
+- Phase 3 v4 one-batch train smoke
+- Phase 3 v4 4-step sample smoke
+
+Important implementation note:
+
+- The original hard gate `no row overlaps more than 2 slots` does not hold for the current fixed packing.
+- Real overlap audits show a stable maximum of `4` because the classifier tail packs slot ids `[6, 7, 8, 9]` into one boundary row.
+- The audit still hard-fails on exact accounting and decode mismatches, but the overlap-count hard failure is now `>4`, with `row_overlap_count_max` tracked explicitly as a warning metric.
+
+### 15.8 Phase 3 v4 stage-gate outcome
+
+The full `Phase 3 v4` run is now complete:
+
+- full prep finished on all `3004` `Phase 2 v2` samples
+- full `100`-epoch `8`-GPU training completed
+- quick `32`-step screens were run on checkpoints:
+  - `020`
+  - `040`
+  - `060`
+  - `080`
+  - `100`
+- the best quick checkpoint was `epoch_080.pt`
+- the held-out downstream compare and a confirmatory full-step single-sample diagnostic were both run on `epoch_080.pt`
+
+Observed result:
+
+- `v4` remained numerically stable
+- `v4` preserved exact masking (`inactive_abs_max = 0.0`)
+- `v4` remained non-memorizing by nearest-train cosine checks
+- `v4` improved slightly over archived `v2` and clearly over `v3` on mean held-out generated best validation accuracy
+- `v4` still did not beat Kaiming on the actual downstream threshold metric
+
+Held-out generated-vs-Kaiming compare summary on `run_000021`:
+
+- `v4` generated best validation accuracy:
+  - seed `2026`: `0.9883`
+  - seed `2027`: `0.9847`
+  - seed `2028`: `0.9850`
+- Kaiming best validation accuracy:
+  - seed `2026`: `0.9858`
+  - seed `2027`: `0.9873`
+  - seed `2028`: `0.9878`
+- `v4` generated steps-to-accept:
+  - `1266`
+  - `1266`
+  - `1266`
+- Kaiming steps-to-accept:
+  - `844`
+  - `844`
+  - `844`
+
+Interpretation:
+
+- this is a partial pass, not a full pass
+- the row-slot heterograph helped
+- but it did not solve the core usefulness problem strongly enough
+- the next branch should not be another local loss tweak on the same graph
+
+### 15.9 Recommended next branch: Phase 2 v3 / Phase 3 v5
+
+Because `v4` was a partial pass, the next branch should follow the previously ranked schema `#2` rather than continue tuning the same row-slot heterograph.
+
+The new branch should be:
+
+- `Phase 2 v3`: row-slot-layer tripartite graph schema
+- `Phase 3 v5`: heterograph diffusion model that consumes that schema
+
+This branch should preserve what already works:
+
+- fixed `256 x 13363` packing
+- exact `layer1_fp32` / `layer3` decode path
+- per-slot normalization
+- `pred_v`
+- existing sampler masking rules
+- current held-out compare protocol
+
+And it should change the representation only:
+
+- add explicit layer nodes above slot nodes
+- add slot-to-layer membership edges
+- add layer-to-layer structural edges
+- keep rows as the only diffused nodes
+
+### 15.10 Why schema #2 is the next move
+
+The row-slot graph taught the model more than the old row-only graph, but not enough.
+
+The missing information is likely architectural role at a level above individual slots:
+
+- whether a slot belongs to `conv0`, `conv1`, `conv2`, `fc0`, or `fc1`
+- whether a layer is followed by pooling
+- where the layer sits in depth order
+- whether the layer is a hidden classifier layer or the output head
+
+Slot nodes alone still force the model to reconstruct too much role information indirectly.
+
+Layer nodes should let the denoiser reason about:
+
+- parameter identity
+- architectural position
+- upstream / downstream relationships
+
+without exploding to a full chunk-level graph.
+
+### 15.11 Proposed graph shape for v5
+
+Use a `HeteroData` graph with three node types:
+
+1. `row`
+   - still the only node type carrying noisy and denoised `layer1`
+2. `slot`
+   - one node per logical tensor slot
+3. `layer`
+   - one node per architectural layer role
+
+Recommended fixed layer-node order:
+
+1. `conv0`
+2. `conv1`
+3. `conv2`
+4. `fc0`
+5. `fc1`
+
+Recommended edge types:
+
+- `('row', 'local', 'row')`
+- `('row', 'overlaps', 'slot')`
+- `('slot', 'contains', 'row')`
+- `('slot', 'belongs_to', 'layer')`
+- `('layer', 'has_slot', 'slot')`
+- `('layer', 'forward', 'layer')`
+
+Deliberate simplification for the first `v5` run:
+
+- remove direct `slot -> slot` structural edges
+- let weight/bias pairing and layer adjacency be mediated through layer nodes
+
+### 15.12 Phase 2 v3 schema requirements
+
+`Phase 2 v3` should write a new canonical artifact root:
+
+- `artifacts/phase2_graph_tensors/cnn_v3`
+
+New required graph payload:
+
+- `layer_mask`
+- `layer_features`
+- `slot_layer_edge_index`
+- `slot_layer_edge_type`
+- `layer_struct_edge_index`
+- `layer_struct_edge_type`
+
+Carry forward unchanged from `Phase 2 v2`:
+
+- `slot_mask`
+- `row_local_edge_index`
+- `row_slot_edge_index`
+- `row_slot_edge_attr`
+- `slot_features`
+- `row_features_static`
+- `layer1_fp32`
+- `layer3`
+- `metadata_cond`
+- `tensor_slices`
+
+### 15.13 Phase 3 v5 model direction
+
+The first `v5` run should stay conservative.
+
+Backbone recommendation:
+
+- keep `HeteroConv`
+- keep hidden size `256`
+- keep `4` blocks
+- keep row decoder shape `256 -> 1024 -> 13363`
+
+Suggested relation ops:
+
+- `('row', 'local', 'row')`: `TransformerConv`
+- `('slot', 'contains', 'row')`: `TransformerConv`
+- `('row', 'overlaps', 'slot')`: `SAGEConv`
+- `('slot', 'belongs_to', 'layer')`: `SAGEConv`
+- `('layer', 'has_slot', 'slot')`: `SAGEConv`
+- `('layer', 'forward', 'layer')`: `SAGEConv`
+
+Keep these training choices unchanged for the first `v5` run:
+
+- `objective = pred_v`
+- `loss_reduction = entry_mean`
+- `x0_loss_weight = 0.0`
+- no extra head-slot weighting
+
+The first `v5` run should isolate the graph change, just as `v4` was meant to do.
+
+### 15.14 Phase 3 v5 decision gate
+
+Use the same stage-gate philosophy as `v4`, but compare against the archived `v4` result first.
+
+Immediate failure:
+
+- any schema-accounting or decode mismatch
+- any non-finite generation
+- any inactive-mask violation
+- any downstream divergence
+
+Representation success:
+
+- `v5` must beat `v4` on the held-out downstream compare
+- and it should improve steps-to-accept relative to `v4`
+
+Partial pass:
+
+- `v5` beats `v4` but still trails Kaiming
+- if that happens, schema `#2` was worthwhile, but the next branch may need either:
+  - a richer layer feature set
+  - or the heavier schema `#3`
+
+Failure:
+
+- if `v5` does not beat `v4`, stop local graph tuning on this branch and move to schema `#3` instead of recycling more loss tweaks

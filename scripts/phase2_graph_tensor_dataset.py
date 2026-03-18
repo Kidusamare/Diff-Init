@@ -43,6 +43,11 @@ except ModuleNotFoundError:
 
 
 SCHEMA_VERSION = "graph_tensor_v1"
+SUPPORTED_SCHEMA_VERSIONS = {
+    SCHEMA_VERSION,
+    "graph_tensor_v2_rowslot_hetero",
+    "graph_tensor_v3_rowslotlayer_tripartite",
+}
 DEFAULT_ROWS = 256
 DEFAULT_COLS = 13363
 DEFAULT_PHASE1_DIR = "artifacts/phase1_model_zoo/cnn_pilot_200"
@@ -420,9 +425,9 @@ def build_manifest(
 
 
 def validate_manifest(manifest: Mapping[str, object]) -> None:
-    if manifest.get("schema_version") != SCHEMA_VERSION:
+    if manifest.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
         raise ValueError(
-            f"unsupported schema version: {manifest.get('schema_version')} != {SCHEMA_VERSION}"
+            f"unsupported schema version: {manifest.get('schema_version')} not in {sorted(SUPPORTED_SCHEMA_VERSIONS)}"
         )
 
     check = copy.deepcopy(dict(manifest))

@@ -19,7 +19,7 @@ from torch.utils.data.distributed import DistributedSampler
 from torch_geometric.loader import DataLoader
 
 from .dataset import GraphDiffusionDataset
-from .model import GraphDiffusionDenoiser
+from .model import build_denoiser
 from .schedule import DiffusionSchedule
 from .utils import DEFAULT_OUTPUT_ROOT, build_phase3_path, ensure_dir, load_json, seed_everything, timestamp_iso
 
@@ -224,9 +224,29 @@ def build_dataloaders(
 
 
 def model_config_from_prep(prep_dir: Path) -> Dict[str, int]:
-    owner_vocab = load_json(prep_dir / "owner_vocab.json")
     norm_stats = load_json(prep_dir / "norm_stats.json")
-    config = {
+    prep_metadata_path = prep_dir / "prep_metadata.json"
+    prep_metadata = load_json(prep_metadata_path) if prep_metadata_path.exists() else {}
+    graph_format = str(prep_metadata.get("graph_format", norm_stats.get("graph_format", "homogeneous")))
+    if graph_format == "rowslotlayer_tripartite":
+        return {
+            "model_kind": "rowslotlayer_tripartite",
+            "cond_dim": int(norm_stats["metadata_cond_dim"]),
+            "slot_feature_dim": int(norm_stats.get("slot_feature_dim", 0)),
+            "row_feature_dim": int(norm_stats.get("row_feature_dim", 0)),
+            "layer_feature_dim": int(norm_stats.get("layer_feature_dim", 0)),
+        }
+    if graph_format == "rowslot_hetero":
+        return {
+            "model_kind": "rowslot_hetero",
+            "cond_dim": int(norm_stats["metadata_cond_dim"]),
+            "slot_feature_dim": int(norm_stats.get("slot_feature_dim", 0)),
+            "row_feature_dim": int(norm_stats.get("row_feature_dim", 0)),
+        }
+
+    owner_vocab = load_json(prep_dir / "owner_vocab.json")
+    config: Dict[str, int | str] = {
+        "model_kind": "homogeneous",
         "num_owners": len(owner_vocab["raw_to_mapped"]),
         "cond_dim": int(norm_stats["metadata_cond_dim"]),
         "slot_feature_dim": int(norm_stats.get("slot_feature_dim", 0)),
@@ -235,11 +255,15 @@ def model_config_from_prep(prep_dir: Path) -> Dict[str, int]:
     if slot_stats_path.exists():
         slot_stats = load_json(slot_stats_path)
         config["num_slots"] = len(slot_stats["slot_order"])
-    return config
+    return config  # type: ignore[return-value]
 
 
 def move_batch_to_device(batch, device: torch.device):
     return batch.to(device)
+
+
+def is_hetero_batch(batch) -> bool:
+    return hasattr(batch, "node_types") and "row" in batch.node_types and "slot" in batch.node_types
 
 
 def compute_batch_metrics(
@@ -254,67 +278,174 @@ def compute_batch_metrics(
     slot_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     batch = move_batch_to_device(batch, device)
-    x0 = batch.x0
-    mask = batch.mask
-    node_mask = batch.node_mask
-    owner_ids = batch.owner_ids
-    slot_ids = getattr(batch, "slot_ids", None)
-    active_frac = batch.active_frac
-    slot_features = getattr(batch, "slot_features", None)
-    edge_index = batch.edge_index
-    cond = batch.cond
-    graph_batch = batch.batch if getattr(batch, "batch", None) is not None else torch.zeros((x0.shape[0],), dtype=torch.long, device=device)
+    if is_hetero_batch(batch):
+        row_store = batch["row"]
+        slot_store = batch["slot"]
+        x0 = row_store.x0
+        mask = row_store.mask
+        node_mask = row_store.node_mask
+        row_features_static = row_store.row_features_static
+        slot_features = slot_store.x
+        slot_mask = slot_store.slot_mask
+        cond = batch.cond
+        row_batch = (
+            row_store.batch
+            if getattr(row_store, "batch", None) is not None
+            else torch.zeros((x0.shape[0],), dtype=torch.long, device=device)
+        )
+        slot_batch = (
+            slot_store.batch
+            if getattr(slot_store, "batch", None) is not None
+            else torch.zeros((slot_features.shape[0],), dtype=torch.long, device=device)
+        )
+        edge_index_dict = {edge_type: batch[edge_type].edge_index for edge_type in batch.edge_types}
+        edge_attr_dict = {
+            edge_type: batch[edge_type].edge_attr
+            for edge_type in batch.edge_types
+            if hasattr(batch[edge_type], "edge_attr")
+        }
 
-    num_graphs = int(cond.shape[0])
-    t_graph = schedule.sample_graph_timesteps(batch_size=num_graphs, device=device)
-    t_node = t_graph[graph_batch]
-    noise = torch.randn_like(x0) * mask
-    xt = schedule.q_sample(x_start=x0, t=t_node, noise=noise, mask=mask)
-    eps_hat = model(
-        xt=xt,
-        t=t_graph,
-        edge_index=edge_index,
-        mask=mask,
-        node_mask=node_mask,
-        owner_ids=owner_ids,
-        slot_ids=slot_ids,
-        active_frac=active_frac,
-        slot_features=slot_features,
-        cond=cond,
-        batch=graph_batch,
-    )
-    target = predict_model_target(schedule=schedule, objective=objective, x0=x0, noise=noise, t=t_node)
-    _eps_hat, x0_hat = model_output_to_eps_and_x0(
-        schedule=schedule,
-        objective=objective,
-        xt=xt,
-        t=t_node,
-        model_output=eps_hat,
-        mask=mask,
-    )
-    if loss_reduction == "slot_balanced" and slot_ids is not None:
-        effective_num_slots = int(num_slots) if num_slots is not None else int(slot_ids.max().item()) + 1
-        primary_loss = slot_balanced_mse_loss(
-            prediction=eps_hat,
-            target=target,
+        num_graphs = int(cond.shape[0])
+        t_graph = schedule.sample_graph_timesteps(batch_size=num_graphs, device=device)
+        t_row = t_graph[row_batch]
+        noise = torch.randn_like(x0) * mask
+        xt = schedule.q_sample(x_start=x0, t=t_row, noise=noise, mask=mask)
+        if "layer" in batch.node_types:
+            layer_store = batch["layer"]
+            layer_features = layer_store.x
+            layer_mask = layer_store.layer_mask
+            layer_batch = (
+                layer_store.batch
+                if getattr(layer_store, "batch", None) is not None
+                else torch.zeros((layer_features.shape[0],), dtype=torch.long, device=device)
+            )
+            eps_hat = model(
+                xt=xt,
+                t=t_graph,
+                edge_index_dict=edge_index_dict,
+                edge_attr_dict=edge_attr_dict,
+                mask=mask,
+                node_mask=node_mask,
+                row_features_static=row_features_static,
+                slot_features=slot_features,
+                slot_mask=slot_mask,
+                layer_features=layer_features,
+                layer_mask=layer_mask,
+                cond=cond,
+                row_batch=row_batch,
+                slot_batch=slot_batch,
+                layer_batch=layer_batch,
+            )
+        else:
+            eps_hat = model(
+                xt=xt,
+                t=t_graph,
+                edge_index_dict=edge_index_dict,
+                edge_attr_dict=edge_attr_dict,
+                mask=mask,
+                node_mask=node_mask,
+                row_features_static=row_features_static,
+                slot_features=slot_features,
+                slot_mask=slot_mask,
+                cond=cond,
+                row_batch=row_batch,
+                slot_batch=slot_batch,
+            )
+        target = predict_model_target(schedule=schedule, objective=objective, x0=x0, noise=noise, t=t_row)
+        _eps_hat, x0_hat = model_output_to_eps_and_x0(
+            schedule=schedule,
+            objective=objective,
+            xt=xt,
+            t=t_row,
+            model_output=eps_hat,
             mask=mask,
-            slot_ids=slot_ids,
-            graph_batch=graph_batch,
-            num_slots=effective_num_slots,
-            slot_weights=slot_weights,
         )
-        x0_recon = slot_balanced_mse_loss(
-            prediction=x0_hat,
-            target=x0,
-            mask=mask,
-            slot_ids=slot_ids,
-            graph_batch=graph_batch,
-            num_slots=effective_num_slots,
-            slot_weights=slot_weights,
-        )
+        if loss_reduction == "slot_balanced" and hasattr(row_store, "primary_slot_id"):
+            slot_ids = row_store.primary_slot_id
+            effective_num_slots = int(num_slots) if num_slots is not None else int(slot_ids.max().item()) + 1
+            primary_loss = slot_balanced_mse_loss(
+                prediction=eps_hat,
+                target=target,
+                mask=mask,
+                slot_ids=slot_ids,
+                graph_batch=row_batch,
+                num_slots=effective_num_slots,
+                slot_weights=slot_weights,
+            )
+            x0_recon = slot_balanced_mse_loss(
+                prediction=x0_hat,
+                target=x0,
+                mask=mask,
+                slot_ids=slot_ids,
+                graph_batch=row_batch,
+                num_slots=effective_num_slots,
+                slot_weights=slot_weights,
+            )
+        else:
+            primary_loss = masked_eps_mse_loss(eps_hat=eps_hat, eps=target, mask=mask)
+            x0_recon = masked_x0_recon_loss(x0_hat=x0_hat, x0=x0, mask=mask)
     else:
-        primary_loss = masked_eps_mse_loss(eps_hat=eps_hat, eps=target, mask=mask)
-        x0_recon = masked_x0_recon_loss(x0_hat=x0_hat, x0=x0, mask=mask)
+        x0 = batch.x0
+        mask = batch.mask
+        node_mask = batch.node_mask
+        owner_ids = batch.owner_ids
+        slot_ids = getattr(batch, "slot_ids", None)
+        active_frac = batch.active_frac
+        slot_features = getattr(batch, "slot_features", None)
+        edge_index = batch.edge_index
+        cond = batch.cond
+        graph_batch = batch.batch if getattr(batch, "batch", None) is not None else torch.zeros((x0.shape[0],), dtype=torch.long, device=device)
+
+        num_graphs = int(cond.shape[0])
+        t_graph = schedule.sample_graph_timesteps(batch_size=num_graphs, device=device)
+        t_node = t_graph[graph_batch]
+        noise = torch.randn_like(x0) * mask
+        xt = schedule.q_sample(x_start=x0, t=t_node, noise=noise, mask=mask)
+        eps_hat = model(
+            xt=xt,
+            t=t_graph,
+            edge_index=edge_index,
+            mask=mask,
+            node_mask=node_mask,
+            owner_ids=owner_ids,
+            slot_ids=slot_ids,
+            active_frac=active_frac,
+            slot_features=slot_features,
+            cond=cond,
+            batch=graph_batch,
+        )
+        target = predict_model_target(schedule=schedule, objective=objective, x0=x0, noise=noise, t=t_node)
+        _eps_hat, x0_hat = model_output_to_eps_and_x0(
+            schedule=schedule,
+            objective=objective,
+            xt=xt,
+            t=t_node,
+            model_output=eps_hat,
+            mask=mask,
+        )
+        if loss_reduction == "slot_balanced" and slot_ids is not None:
+            effective_num_slots = int(num_slots) if num_slots is not None else int(slot_ids.max().item()) + 1
+            primary_loss = slot_balanced_mse_loss(
+                prediction=eps_hat,
+                target=target,
+                mask=mask,
+                slot_ids=slot_ids,
+                graph_batch=graph_batch,
+                num_slots=effective_num_slots,
+                slot_weights=slot_weights,
+            )
+            x0_recon = slot_balanced_mse_loss(
+                prediction=x0_hat,
+                target=x0,
+                mask=mask,
+                slot_ids=slot_ids,
+                graph_batch=graph_batch,
+                num_slots=effective_num_slots,
+                slot_weights=slot_weights,
+            )
+        else:
+            primary_loss = masked_eps_mse_loss(eps_hat=eps_hat, eps=target, mask=mask)
+            x0_recon = masked_x0_recon_loss(x0_hat=x0_hat, x0=x0, mask=mask)
     loss = primary_loss + float(x0_loss_weight) * x0_recon
     return loss, x0_recon, xt
 
@@ -466,6 +597,17 @@ def main(argv: List[str] | None = None) -> Dict[str, object]:
         )
 
         model_config = model_config_from_prep(prep_dir)
+        if str(model_config.get("model_kind", "homogeneous")) in {"rowslot_hetero", "rowslotlayer_tripartite"}:
+            if float(args.x0_loss_weight) == float(parser.get_default("x0_loss_weight")):
+                args.x0_loss_weight = 0.0
+            if str(args.loss_reduction) == str(parser.get_default("loss_reduction")):
+                args.loss_reduction = "entry_mean"
+            if float(args.bias_slot_weight) == float(parser.get_default("bias_slot_weight")):
+                args.bias_slot_weight = 1.0
+            if float(args.fc1_weight_slot_weight) == float(parser.get_default("fc1_weight_slot_weight")):
+                args.fc1_weight_slot_weight = 1.0
+            if float(args.fc1_bias_slot_weight) == float(parser.get_default("fc1_bias_slot_weight")):
+                args.fc1_bias_slot_weight = 1.0
         slot_order = []
         slot_weights = None
         slot_weight_config: Dict[str, float] = {}
@@ -481,10 +623,17 @@ def main(argv: List[str] | None = None) -> Dict[str, object]:
                 fc1_bias_slot_weight=float(args.fc1_bias_slot_weight),
             )
             slot_weights = slot_weights.to(device)
-        model = GraphDiffusionDenoiser(**model_config).to(device)
+        model_kind = str(model_config.get("model_kind", "homogeneous"))
+        model = build_denoiser(model_config).to(device)
         schedule = DiffusionSchedule(timesteps=int(args.timesteps)).to(device)
         if world_size > 1:
-            model = DDP(model, device_ids=[local_rank] if torch.cuda.is_available() else None)
+            # The row-slot heterograph can legitimately skip relation-specific
+            # parameters on a given rank depending on the sampled batch.
+            model = DDP(
+                model,
+                device_ids=[local_rank] if torch.cuda.is_available() else None,
+                find_unused_parameters=(model_kind in {"rowslot_hetero", "rowslotlayer_tripartite"}),
+            )
 
         optimizer = AdamW(unwrap_model(model).parameters(), lr=float(args.lr), weight_decay=float(args.weight_decay))
         steps_per_epoch = math.ceil(len(train_loader) / max(1, int(args.gradient_accumulation_steps)))
@@ -583,6 +732,7 @@ def main(argv: List[str] | None = None) -> Dict[str, object]:
                 "timestamp_iso": timestamp_iso(),
                 "epoch": epoch,
                 "global_step": global_step,
+                "model_kind": model_kind,
                 "train_loss": train_loss,
                 "val_loss": val_loss,
                 "train_x0_recon_loss": train_x0,
@@ -625,6 +775,7 @@ def main(argv: List[str] | None = None) -> Dict[str, object]:
             "world_size": int(world_size),
             "train_dataset_len": len(train_dataset),
             "val_dataset_len": len(val_dataset),
+            "model_kind": model_kind,
             "objective": str(args.objective),
             "x0_loss_weight": float(args.x0_loss_weight),
             "loss_reduction": str(args.loss_reduction),

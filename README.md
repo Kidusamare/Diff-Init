@@ -272,7 +272,11 @@ python scripts/phase3_eval.py \
 Phase 3 tests:
 
 ```bash
-python -m pytest tests/test_phase3_baseline.py tests/test_phase3_eval.py
+python -m pytest \
+  tests/test_phase2_graph_tensor_dataset_v2.py \
+  tests/test_phase3_baseline.py \
+  tests/test_phase3_v4.py \
+  tests/test_phase3_eval.py
 ```
 
 Setup V2 commands:
@@ -325,6 +329,169 @@ Current Setup V2 findings:
 - The new objective surface supports both `pred_noise` and `pred_v`; the current `v2` run uses `pred_v`.
 - `Setup V3` keeps the `v2` representation, but the train loop now defaults to slot-balanced loss reduction, `x0_loss_weight=0.1`, and modest extra weighting on bias slots plus `fc1.weight` / `fc1.bias`.
 - On this machine, multi-GPU Phase 3 training still requires `NCCL_P2P_DISABLE=1`.
+
+Phase 2 v2 / Phase 3 v4 commands:
+
+```bash
+# 1) scan the Phase 1 zoo into the new row-slot heterograph manifest
+python scripts/phase2_graph_tensor_dataset_v2.py scan \
+  --phase1-dir artifacts/phase1_model_zoo/cnn_pilot_200 \
+  --output-dir artifacts/phase2_graph_tensors/cnn_v2 \
+  --limit 50
+
+# 2) run the overlap audit gate
+python scripts/phase2_graph_tensor_dataset_v2.py overlap-audit \
+  --phase1-dir artifacts/phase1_model_zoo/cnn_pilot_200 \
+  --output-dir artifacts/phase2_graph_tensors/cnn_v2 \
+  --limit 50
+
+# 3) build a first v2 sample subset
+python scripts/phase2_graph_tensor_dataset_v2.py build \
+  --phase1-dir artifacts/phase1_model_zoo/cnn_pilot_200 \
+  --output-dir artifacts/phase2_graph_tensors/cnn_v2 \
+  --limit 8 \
+  --overwrite
+
+# 4) roundtrip / forward smoke on the new v2 schema
+python scripts/phase2_graph_tensor_dataset_v2.py smoke \
+  --phase1-dir artifacts/phase1_model_zoo/cnn_pilot_200 \
+  --output-dir artifacts/phase2_graph_tensors/cnn_v2
+
+# 5) audit and build Phase 3 v4 prep from Phase 2 v2
+python scripts/phase3_prepare.py \
+  --mode audit \
+  --phase2-dir artifacts/phase2_graph_tensors/cnn_v2 \
+  --limit 8
+
+python scripts/phase3_prepare.py \
+  --mode build \
+  --phase2-dir artifacts/phase2_graph_tensors/cnn_v2 \
+  --output-root artifacts/phase3_graph_diffusion/cnn_v4_smoke
+
+python scripts/phase3_prepare.py \
+  --mode smoke \
+  --prep-dir artifacts/phase3_graph_diffusion/cnn_v4_smoke/prep
+
+# 6) Phase 3 v4 train smoke
+python scripts/phase3_train.py \
+  --prep-dir artifacts/phase3_graph_diffusion/cnn_v4_smoke/prep \
+  --output-root artifacts/phase3_graph_diffusion/cnn_v4_smoke \
+  --max-epochs 1 \
+  --limit-train-batches 1 \
+  --limit-val-batches 1
+
+# 7) Phase 3 v4 sample smoke
+python scripts/phase3_sample.py \
+  --prep-dir artifacts/phase3_graph_diffusion/cnn_v4_smoke/prep \
+  --checkpoint-path artifacts/phase3_graph_diffusion/cnn_v4_smoke/train/checkpoints/epoch_001.pt \
+  --sample-path artifacts/phase2_graph_tensors/cnn_v2/samples/run_000000.pt \
+  --output-root artifacts/phase3_graph_diffusion/cnn_v4_smoke \
+  --num-steps-override 4
+```
+
+Row-slot overlap audit note:
+
+- The fixed `256x13363` packing does not satisfy the original `<=2 slots per row` assumption near the classifier tail.
+- Real audit runs show a stable maximum overlap count of `4`, specifically the packed row that crosses slot ids `[6, 7, 8, 9]`.
+- The audit still hard-fails on exact accounting mismatches, but the row-overlap gate now fails only above `4` and records `row_overlap_count_max` as a warning metric.
+
+Phase 3 v4 default isolation behavior:
+
+- When prep `graph_format=rowslot_hetero`, the train script automatically falls back to the graph-isolation defaults unless explicitly overridden:
+  - `objective=pred_v`
+  - `loss_reduction=entry_mean`
+  - `x0_loss_weight=0.0`
+  - no extra head-slot weighting
+
+Phase 2 v3 / Phase 3 v5 commands:
+
+```bash
+# 1) scan the Phase 1 zoo into the row-slot-layer tripartite manifest
+python scripts/phase2_graph_tensor_dataset_v3.py scan \
+  --phase1-dir artifacts/phase1_model_zoo/cnn_pilot_200 \
+  --output-dir artifacts/phase2_graph_tensors/cnn_v3 \
+  --limit 50
+
+# 2) run the tripartite overlap + membership audit gate
+python scripts/phase2_graph_tensor_dataset_v3.py overlap-audit \
+  --phase1-dir artifacts/phase1_model_zoo/cnn_pilot_200 \
+  --output-dir artifacts/phase2_graph_tensors/cnn_v3 \
+  --limit 50
+
+# 3) build a first v3 sample subset
+python scripts/phase2_graph_tensor_dataset_v3.py build \
+  --phase1-dir artifacts/phase1_model_zoo/cnn_pilot_200 \
+  --output-dir artifacts/phase2_graph_tensors/cnn_v3 \
+  --limit 8 \
+  --overwrite
+
+# 4) roundtrip / forward smoke on the new v3 schema
+python scripts/phase2_graph_tensor_dataset_v3.py smoke \
+  --phase1-dir artifacts/phase1_model_zoo/cnn_pilot_200 \
+  --output-dir artifacts/phase2_graph_tensors/cnn_v3
+
+# 5) audit and build Phase 3 v5 prep from Phase 2 v3
+python scripts/phase3_prepare.py \
+  --mode audit \
+  --phase2-dir artifacts/phase2_graph_tensors/cnn_v3 \
+  --limit 8
+
+python scripts/phase3_prepare.py \
+  --mode build \
+  --phase2-dir artifacts/phase2_graph_tensors/cnn_v3 \
+  --output-root artifacts/phase3_graph_diffusion/cnn_v5_smoke
+
+python scripts/phase3_prepare.py \
+  --mode smoke \
+  --prep-dir artifacts/phase3_graph_diffusion/cnn_v5_smoke/prep
+
+# 6) Phase 3 v5 train smoke
+python scripts/phase3_train.py \
+  --prep-dir artifacts/phase3_graph_diffusion/cnn_v5_smoke/prep \
+  --output-root artifacts/phase3_graph_diffusion/cnn_v5_smoke \
+  --max-epochs 1 \
+  --limit-train-batches 1 \
+  --limit-val-batches 1 \
+  --objective pred_v \
+  --loss-reduction entry_mean \
+  --x0-loss-weight 0.0 \
+  --bias-slot-weight 1.0 \
+  --fc1-weight-slot-weight 1.0 \
+  --fc1-bias-slot-weight 1.0
+
+# 7) Phase 3 v5 sample smoke
+python scripts/phase3_sample.py \
+  --prep-dir artifacts/phase3_graph_diffusion/cnn_v5_smoke/prep \
+  --checkpoint-path artifacts/phase3_graph_diffusion/cnn_v5_smoke/train/checkpoints/epoch_001.pt \
+  --sample-path artifacts/phase2_graph_tensors/cnn_v3/samples/run_000000.pt \
+  --output-root artifacts/phase3_graph_diffusion/cnn_v5_smoke \
+  --num-steps-override 4
+
+# 8) Phase 3 v5 8-GPU DDP smoke on this machine
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 NCCL_P2P_DISABLE=1 \
+torchrun --standalone --nproc_per_node=8 scripts/phase3_train.py \
+  --prep-dir artifacts/phase3_graph_diffusion/cnn_v5_smoke/prep \
+  --output-root artifacts/phase3_graph_diffusion/cnn_v5_ddp_smoke \
+  --max-epochs 1 \
+  --limit-train-batches 1 \
+  --limit-val-batches 1 \
+  --objective pred_v \
+  --loss-reduction entry_mean \
+  --x0-loss-weight 0.0 \
+  --bias-slot-weight 1.0 \
+  --fc1-weight-slot-weight 1.0 \
+  --fc1-bias-slot-weight 1.0 \
+  --checkpoint-every 1
+```
+
+Phase 3 v5 default isolation behavior:
+
+- When prep `graph_format=rowslotlayer_tripartite`, the first graph-only run should keep the conservative `V4` defaults:
+  - `objective=pred_v`
+  - `loss_reduction=entry_mean`
+  - `x0_loss_weight=0.0`
+  - no extra head-slot weighting
+- The tripartite branch keeps direct `slot -> slot` structural edges and adds `slot -> layer` membership plus `layer -> layer` forward-order edges.
 
 ## Phase 4 (Future): Generation & Initialization
 *Objective: Use the trained model to initialize a brand new network.*
